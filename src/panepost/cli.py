@@ -1,9 +1,10 @@
 """panepost (`ag`) — a tmux-native control desk for mixed AI coding agents.
 
   ag ls [filter] [-t] [--json]   list agents grouped by tmux session; -t = flat, most recent first
-  ag send [--dry-run] <target> <message>
+  ag send [--dry-run] [--no-pane-refs] <target> <message>
                                  deliver without interrupting: Codex via native `codex queue`,
-                                 others via tmux when the idle input box can be verified
+                                 others via tmux when the idle input box can be verified;
+                                 append live locations for bare %N references (opt out with --no-pane-refs)
   ag me [--pane %N] [--copy]     this pane's reply line:  ag send %12 "…"   # claude work:api(1)-2(%12) · API review
   ag cp <target> [send|id|pane|addr|resume|cwd|name]   copy to clipboard (default: send line)
   ag where <target>              show the pane and a pasteable navigation command
@@ -545,6 +546,139 @@ def label(p):
     return f"{location} · {name}" if name else location
 
 
+# A display-only index: never rewrite a user's prose, command, path, or URL.
+PANE_REF_LIMIT = 12
+PANE_REF_SCAN_MAX_CHARS = 65536  # leave unusually large payloads untouched
+PANE_REF_HEADER = "[ag pane references (at send time)]"
+PANE_REF_RE = re.compile(r"%(?:0|[1-9][0-9]*)(?![0-9A-Za-z_%$]|\.[0-9A-Za-z_])")
+PANE_REF_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+PANE_REF_URL = re.compile(r"(?<![A-Za-z0-9+.-])(?:[A-Za-z][A-Za-z0-9+.-]*://|www\.)[^\s<>\"'`，。！？；、：）】》]+", re.I)
+PANE_REF_JOBSPEC = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:kill|fg|bg|wait|jobs|disown)\s+(?:(?:-s\s+[A-Za-z0-9]+|-[A-Za-z0-9]+|--)\s+)*%[0-9]+(?![0-9A-Za-z_])")
+PANE_REF_COMMAND_LINE = re.compile(
+    r"^\s*(?:\$\s+)?(?:ag|tmux|printf|echo|curl|wget|python[0-9.]*|bash|sh|zsh|ssh|git|sed|awk|grep|rg)\s+")
+
+
+def pane_reference_prose(message):
+    """Conservatively mask code and URLs for pane-reference discovery only.
+
+    This is not a parser for all natural language or shell formats. The exact
+    original text is always delivered. Unknown or ambiguous references are
+    never resolved by a fuzzy lookup or alias.
+    """
+    fence = None
+    inline_ticks = None
+    for line in message.splitlines():
+        mark = PANE_REF_FENCE.match(line) if inline_ticks is None else None
+        if fence:
+            if mark and mark[1][0] == fence[0] and len(mark[1]) >= len(fence) and not mark[2].strip():
+                fence = None
+            continue
+        if mark:
+            fence = mark[1]
+            continue
+        if inline_ticks is None and (line.startswith(("    ", "\t")) or PANE_REF_COMMAND_LINE.match(line)):
+            continue
+        # Markdown code spans can cross line boundaries. An unclosed delimiter
+        # protects the rest of the message to avoid guessing at code contents.
+        chunks, pos = [], 0
+        while pos < len(line):
+            if inline_ticks is None:
+                opening = re.search(r"`+", line[pos:])
+                if not opening:
+                    chunks.append(line[pos:])
+                    break
+                begin, end = pos + opening.start(), pos + opening.end()
+                chunks.append(line[pos:begin])
+                # Agents often wrap an actual pane identifier in Markdown
+                # backticks. A span containing ONLY that identifier is still
+                # a reference; command/format expressions remain masked.
+                ticks = end - begin
+                pair = re.search(r"(?<!`)`{" + str(ticks) + r"}(?!`)", line[end:])
+                content = line[end:end + pair.start()] if pair else ""
+                if pair and re.fullmatch(r"%(?:0|[1-9][0-9]*)", content):
+                    chunks.append(" " * ticks + content + " " * ticks)
+                    pos = end + pair.end()
+                    continue
+                chunks.append(" " * ticks)
+                inline_ticks = ticks
+                pos = end
+            else:
+                close = re.search(r"(?<!`)`{" + str(inline_ticks) + r"}(?!`)", line[pos:])
+                if not close:
+                    chunks.append(" " * (len(line) - pos))
+                    break
+                stop = pos + close.end()
+                chunks.append(" " * (stop - pos))
+                pos, inline_ticks = stop, None
+        prose = PANE_REF_URL.sub(lambda hit: " " * len(hit[0]), "".join(chunks))
+        yield PANE_REF_JOBSPEC.sub(lambda hit: " " * len(hit[0]), prose)
+
+
+def pane_reference_label(p):
+    """Use confirmed location, never a guessed Codex thread title."""
+    def clean(value, limit):
+        value = "".join(ch for ch in label_text(value) if unicodedata.category(ch) not in ("Cf", "Cs"))
+        value = value.replace("【", "［").replace("[", "［")
+        return value if len(value) <= limit else value[:limit - 1] + "…"
+    loc = f"{clean(p.get('kind') or 'shell', 20)} {clean(display_address(p), 180)}({p['pane_id']})"
+    name = p.get("name") or ""
+    if p.get("kind") == "codex" and p.get("id_source") not in ("hook", "footer"):
+        name = ""  # an ambiguous/unknown thread title is only a guess
+    name = clean(name, 80)
+    return f"{loc} · {name}" if name else loc
+
+
+def pane_reference_footer(message, reg, sender=None):
+    """Map distinct bare pane IDs to unique live Agent labels, no extra scan.
+
+    A pane ID only describes the registry snapshot at send time, not a stable
+    thread ID or historical identity. Never resolve it through user aliases.
+    """
+    if len(message) > PANE_REF_SCAN_MAX_CHARS or "%" not in message:
+        return ""
+    # A complete machine-readable JSON object/array is not prose.
+    if message.lstrip().startswith(("{", "[")):
+        try:
+            if isinstance(json.loads(message), (dict, list)):
+                return ""
+        except (ValueError, RecursionError):
+            pass
+    by_id = {}
+    for p in reg["panes"]:
+        pid = p.get("pane_id") or ""
+        if isinstance(pid, str) and re.fullmatch(r"%(?:0|[1-9][0-9]*)", pid):
+            by_id.setdefault(pid, []).append(p)
+    seen, entries = set(), []
+    for line in pane_reference_prose(message):
+        previous_end = -2
+        for hit in PANE_REF_RE.finditer(line):
+            pid, start = hit[0], hit.start()
+            # Avoid percent escapes, path segments, identifiers, format
+            # strings and %%16. Allow natural %16/%21 lists in prose only.
+            before = line[start - 1] if start else ""
+            if before and (before.isascii() and (before.isalnum() or before in "_%/\\:.-?&=+#@$)]")):
+                if not (before == "/" and previous_end == start - 1):
+                    continue
+            previous_end = hit.end()
+            if pid in seen or len(by_id.get(pid, ())) != 1:
+                continue
+            p = by_id[pid][0]
+            # The sender's complete location is already in the message header.
+            # Do not suppress a stale/historical address: the added index shows
+            # today's snapshot, clearly separated from the original text.
+            if (sender and pid == sender.get("pane_id")) or f"{display_address(p)}({pid})" in message:
+                continue
+            seen.add(pid)
+            entries.append(f"{pid} → {pane_reference_label(p)}")
+    if not entries:
+        return ""
+    lines = [PANE_REF_HEADER, *entries[:PANE_REF_LIMIT]]
+    if len(entries) > PANE_REF_LIMIT:
+        lines.append(f"{len(entries) - PANE_REF_LIMIT} additional locations omitted; use ag where to check live positions.")
+    return "\n".join(lines)
+
+
 def reply_line(p, tgt=None):
     return f'ag send {tgt or p["pane_id"]} "…"   # {label(p)}'
 
@@ -697,8 +831,12 @@ def send_refusal(p):
 def cmd_send(args):
     dry = "--dry-run" in args
     args = [a for a in args if a != "--dry-run"]
+    pane_refs = True
+    while args and args[0] == "--no-pane-refs":
+        pane_refs = False
+        args = args[1:]
     if len(args) < 2:
-        print("usage: ag send [--dry-run] <target> <message>", file=sys.stderr)
+        print("usage: ag send [--dry-run] [--no-pane-refs] <target> <message>", file=sys.stderr)
         return 2
     target, msg = args[0], " ".join(args[1:])
     reg = scan()
@@ -713,7 +851,10 @@ def cmd_send(args):
         print("refused: the target is yourself", file=sys.stderr)
         return 3
     sender, recipient = label(src), label(p)
+    footer = pane_reference_footer(msg, reg, sender=src) if pane_refs else ""
     body = "[ag from %s] %s" % (sender, msg)
+    if footer:
+        body += "\n\n" + footer
     rec = {"ts": now_iso(), "from": sender, "to": recipient, "to_id": p.get("id"),
            "sha256": hashlib.sha256(body.encode()).hexdigest(), "chars": len(body)}
     queue = can_native_queue(p)
@@ -722,6 +863,8 @@ def cmd_send(args):
         how = "codex-queue" if queue else f"refused({refusal[0]})" if refusal else "tmux"
         print("dry-run from=%s -> %s  id=%s(%s) state=%s method=%s" % (
             sender, recipient, p.get("id"), p.get("id_source"), state_of(p), how))
+        if footer:
+            print(footer)  # preview only registry labels, not the original message
         return 0
     if queue:
         codex = CODEX_CFG.get("bin") or shutil.which("codex") or "codex"

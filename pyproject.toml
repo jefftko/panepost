@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "panepost"
-version = "0.0.2"
+version = "0.0.3"
 description = "A tmux-native control desk for listing AI coding agents, routing messages to supported clients, and restoring sessions."
 readme = "README.md"
 license = "MIT"

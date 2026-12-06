@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.3 — 2026-12-06
+
+- Append a bounded, human-readable live pane index for bare pane IDs mentioned in message prose, preserving the original message.
+- Skip ambiguous references, already qualified locations, URL escapes, shell jobspecs, code and structured JSON; support bare IDs in Markdown inline spans.
+- Preview the index in dry-run and opt out with `--no-pane-refs` without disabling sender attribution or delivery safety checks.
+
 ## 0.0.2 — 2026-11-27
 
 - Show the tmux session, window name, indexes and pane ID alongside the agent name in send headers, send receipts and reply lines.

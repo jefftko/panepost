@@ -10,7 +10,7 @@ $ ag ls -t
   1h  idle  claude   9d0e4b11  web:1.1            web-c4                         ~/code/web
 ```
 
-> Status: **0.0.2**, early. Tested on macOS + tmux 3.6 with Claude Code and Codex CLI.
+> Status: **0.0.3**, early. Tested on macOS + tmux 3.6 with Claude Code and Codex CLI.
 
 Use `ag where <target>` to print a readable location and a copyable `ag go` command without moving focus.
 
@@ -49,7 +49,7 @@ Optional — let Codex sessions register their thread id (more reliable than rea
 
 ```bash
 ag ls [filter] [-t] [--json]     # grouped by tmux session; -t = flat, most recent first
-ag send [--dry-run] <target> <message>
+ag send [--dry-run] [--no-pane-refs] <target> <message>
 ag me [--copy]                   # your reply line
 ag cp <target> [send|id|pane|addr|resume|cwd|name]
 ag where <target>                # show the pane and a pasteable jump command
@@ -73,6 +73,17 @@ ag scan [--quiet]                # refresh registry + snapshot (run it from cron
 | opencode / cursor-agent / gemini | process in the pane | — | listing and navigation |
 
 The status parser uses the visible input box and footer in `tmux capture-pane -e`. These layouts can change between CLI releases. If delivery is uncertain, check the pane before retrying. PanePost may have left text in the input box.
+
+### Readable references inside messages
+
+When a message mentions a bare pane ID, PanePost can add a short live location index without rewriting the original text. For example, a message saying `Please review %16` may end with:
+
+```text
+[ag pane references (at send time)]
+%16 → claude work:review(3)-1(%16) · API review
+```
+
+The mapping comes from the same live scan used for dispatch. It is not a historical identity or an authorization. Unknown or ambiguous pane IDs are not guessed, unconfirmed Codex thread titles are omitted, repeated references are deduplicated, and the index is bounded to 12 locations. Common URL escapes, format strings, shell job references, code blocks and complete JSON payloads are excluded conservatively. A Markdown inline span containing only a pane ID is supported. Use `ag send --no-pane-refs <target> <message>` for machine-oriented or exact quoted messages; the normal sender header is retained. Very large messages skip indexing; the original text is still delivered. Pane names and locations in the index are visible to the recipient. Dry-run previews the index without sending or logging messages. The existing queue/tmux route and safety checks are unchanged.
 
 Use `ag send --dry-run %12 "example"` to see the source, destination and planned route. In `work:ops(1)-1(%12)`, `work` is the session, `ops` is window 1, and the final `1` is the pane index. You can address this pane as `%12`, `work:1.1` or `'work:ops(1)-1'` in a shell.
 
